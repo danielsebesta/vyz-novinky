@@ -11,7 +11,7 @@ Pipeline se spouští každý den v naplánovaný čas (výchozí 11:00 CET) a p
 1. **Scraping** — stáhne články z desítek českých zpravodajských RSS feedů (u krátkých perexů stáhne celý článek) s rate limitingem per doména, rotací User-Agent a volitelným SOCKS5 proxy přes Cloudflare WARP
 2. **Extrakce faktů** — mini model vytáhne konkrétní fakta (čísla, jména, místa, výsledky)
 3. **Kategorizace** — hybridní přístup: Python keyword matching pro ~80 % faktů, mini model pro zbytek. 8 kategorií (politika, sport, ekonomika, technologie, kultura, věda, společnost, svět)
-4. **Generování otázek** — GPT-5.4 vytvoří 20 výběrových + 20 číselných otázek s validací, deduplikací a backfillem
+4. **Generování otázek** — GPT-5.4 vytvoří 20 výběrových a 20 tipovacích otázek (číselné, nejvýš 6 textových a 3 mapové se souřadnicemi z OpenStreetMap) s validací, deduplikací a backfillem
 5. **Upload** — ve 12:00 odešle otázky do Vyzyvatel API
 6. **Cleanup** — smaže otázky starší než 7 dní
 

@@ -11,6 +11,7 @@ import base64
 import socket
 import subprocess
 import threading
+import unicodedata
 from collections import Counter, OrderedDict
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -97,12 +98,14 @@ def _model_list(env_name: str, default: str) -> list[str]:
 # its free tier, which never charges, and only then paid cheap models (need credits).
 _XP_FALLBACKS = ("xp:gpt-6-luna:free,xp:deepseek-flash-latest:free,"
                  "xp:gpt-6-luna,xp:claude-haiku-5.5,xp:glm-5.3-flash")
-MINI_MODELS = _model_list("MINI_MODELS", "gpt-5.4-mini,gpt-5.6-luna," + _XP_FALLBACKS)
-PREMIUM_MODELS = _model_list("PREMIUM_MODELS", "gpt-5.4,gpt-6-luna," + _XP_FALLBACKS)
+MINI_MODELS = _model_list("MINI_MODELS", "gpt-5.4-mini,gpt-5.4-nano," + _XP_FALLBACKS)
+PREMIUM_MODELS = _model_list("PREMIUM_MODELS", "gpt-5.4,gpt-5.2," + _XP_FALLBACKS)
 MINI_MODEL = MINI_MODELS[0]
 PREMIUM_MODEL = PREMIUM_MODELS[0]
 NUM_PICK = 20
-NUM_NUMBER = 20
+NUM_OPEN = 20   # distance questions: number, text and map together
+MAX_TEXT = 6    # ceilings, number questions fill the rest
+MAX_MAP = 3
 OUTPUT_DIR = "daily_questions"
 OUTPUT_FILENAME = "questions_{date}.json"
 API_TIMEOUT = 300
@@ -235,8 +238,8 @@ def preflight_check():
 
 class Question(BaseModel):
     content: str = Field(description="Question text.")
-    questionType: Literal["pick", "number"] = Field(description="Question type.")
-    correctAnswer: str = Field(description="The correct answer (integer string for number type).")
+    questionType: Literal["pick", "number", "text", "map"] = Field(description="Question type.")
+    correctAnswer: str = Field(description="Correct answer. number: integer string. text: variants separated by ;. map: place as 'Town, Country'.")
     wrongAnswers: Optional[List[str]] = Field(default_factory=list, description="3 fake answers (only for pick type).")
 
 
@@ -1318,12 +1321,28 @@ MANDATORY PROCESS:
 
 QUANTITIES (strictly follow!):
 - EXACTLY {NUM_PICK}x "pick" (multiple choice from 4 options) - do these FIRST.
-- EXACTLY {NUM_NUMBER}x "number" (answer is an integer) - do these NEXT.
-- TOTAL {NUM_PICK + NUM_NUMBER} questions.
+- EXACTLY {NUM_OPEN} open questions, made of:
+  - up to {MAX_TEXT}x "text" (player types a short answer)
+  - up to {MAX_MAP}x "map" (player clicks the place on a world map)
+  - "number" (answer is an integer) for all the rest
+- "text" and "map" are ceilings. Use one only when the facts give a really good question, otherwise write a "number" question.
+- TOTAL {NUM_PICK + NUM_OPEN} questions.
 
 FORMAT:
 - pick: correctAnswer + exactly 3 believable wrongAnswers.
 - number: correctAnswer is an INTEGER as a string (no decimals!). wrongAnswers = [].
+- text: correctAnswer holds 1 to 5 equally correct spellings separated by ";", each at most 20 characters. wrongAnswers = [].
+- map: correctAnswer is the place as "Town or landmark, Country" in Czech. wrongAnswers = [].
+
+RULES FOR TEXT QUESTIONS:
+- Only names of people, places, organisations, works and unambiguous terms. NEVER numbers, dates, times or yes/no.
+- The question must make clear what to type (first name, surname, full name, abbreviation...).
+- The answer is in the basic form (1st case). Capital letters and diacritics do not matter, do not list such variants.
+
+RULES FOR MAP QUESTIONS:
+- The answer is one precise point: a town, village, building or landmark. NEVER a country, region, river or sea.
+- The question asks where something happened or stands and MUST NOT name that place.
+- Players know the answer only roughly, so prefer places with a clear story in the facts.
 
 ═══════════════════════════════════════════════
 CATEGORY BALANCE (MANDATORY — VIOLATION = FAILURE):
@@ -1432,6 +1451,49 @@ def _question_words(text: str) -> set[str]:
     return {w for w in words if len(w) > 2 and w not in stop}
 
 
+def _fold(text: str) -> str:
+    """Lowercase without diacritics, the way the game compares text answers."""
+    decomposed = unicodedata.normalize("NFD", text.lower())
+    return " ".join("".join(c for c in decomposed if not unicodedata.combining(c)).split())
+
+
+def _text_variants(answer: str) -> list[str]:
+    """Accepted spellings the API will take, or [] when the answer is unusable."""
+    variants: dict[str, str] = {}
+    for part in answer.split(";"):
+        part = " ".join(part.split())
+        if part and len(part) <= 20 and not any(c.isdigit() for c in part):
+            variants.setdefault(_fold(part), part)
+    return list(variants.values())[:5]
+
+
+_geocode_cache: dict[str, str | None] = {}
+
+
+def _geocode(place: str) -> str | None:
+    """'lat,lng' of a town or landmark from OpenStreetMap. Models cannot be trusted with coordinates."""
+    if place in _geocode_cache:
+        return _geocode_cache[place]
+    result = None
+    try:
+        time.sleep(1.1)  # Nominatim allows one request per second
+        res = requests.get(
+            "https://nominatim.openstreetmap.org/search",
+            params={"q": place, "format": "jsonv2", "limit": 1},
+            headers={"User-Agent": "daily-quiz-bot/1.0"}, timeout=15,
+        )
+        res.raise_for_status()
+        hits = res.json()
+        too_big = {"continent", "country", "state", "region", "county", "ocean", "sea", "river", "archipelago"}
+        if hits and hits[0].get("addresstype") not in too_big:
+            result = f"{float(hits[0]['lat']):.5f},{float(hits[0]['lon']):.5f}"
+    except Exception as e:
+        log(f"  [WARN] Geocoding '{place}' failed: {type(e).__name__}: {e}")
+        return None
+    _geocode_cache[place] = result
+    return result
+
+
 def _validate_questions(questions: list[dict]) -> list[dict]:
     """Filter out duplicate and low-quality questions."""
     seen_contents: set[str] = set()
@@ -1520,6 +1582,22 @@ def _validate_questions(questions: list[dict]) -> list[dict]:
                 log(f"  [WARN] Number cannot be parsed: {q['correctAnswer']}")
                 continue
 
+        # 5b) Text and map checks. One invalid question makes the API reject the whole batch.
+        if q["questionType"] == "text":
+            variants = _text_variants(q["correctAnswer"])
+            if not variants or any(_fold(v) in _fold(q["content"]) for v in variants if len(v) > 2):
+                log(f"  [WARN] Unusable text answer '{q['correctAnswer']}': {q['content'][:60]}...")
+                continue
+            q["correctAnswer"] = ";".join(variants)
+        if q["questionType"] == "map" and not q.get("place"):
+            place = q["correctAnswer"].strip()
+            name = _fold(place.split(",")[0])
+            coords = None if name in _fold(q["content"]) else _geocode(place)
+            if not coords:
+                log(f"  [WARN] Unusable map place '{place}': {q['content'][:60]}...")
+                continue
+            q["place"], q["correctAnswer"] = place, coords
+
         # 6) Self-answering check: if correctAnswer appears verbatim in the question
         if q["correctAnswer"].lower() in q["content"].lower() and len(q["correctAnswer"]) > 2:
             log(f"  [WARN] Self-answering (answer in question): {q['content'][:60]}...")
@@ -1539,7 +1617,7 @@ def _generate_gpt_questions(summary: str, quiz_prompt: str, use_secondary: bool 
     all_q: list[dict] = []
 
     for attempt in range(1, 4):
-        need_total = (NUM_PICK + NUM_NUMBER) - len(all_q)
+        need_total = (NUM_PICK + NUM_OPEN) - len(all_q)
         if need_total <= 0:
             break
 
@@ -1590,13 +1668,13 @@ def generate_questions(summary: str) -> list[dict]:
     validated = _validate_questions(judged)
 
     final_pick = [q for q in validated if q["questionType"] == "pick"]
-    final_num = [q for q in validated if q["questionType"] == "number"]
+    final_open = _take_open([], validated)
 
     MAX_BACKFILL = 3
     for backfill in range(1, MAX_BACKFILL + 1):
         need_p = NUM_PICK - len(final_pick)
-        need_n = NUM_NUMBER - len(final_num)
-        if need_p <= 0 and need_n <= 0:
+        need_o = NUM_OPEN - len(final_open)
+        if need_p <= 0 and need_o <= 0:
             break
 
         # Budget guard — stop backfilling if we're running low
@@ -1611,13 +1689,13 @@ def generate_questions(summary: str) -> list[dict]:
         parts = []
         if need_p > 0:
             parts.append(f"{need_p} pick")
-        if need_n > 0:
-            parts.append(f"{need_n} number")
+        if need_o > 0:
+            parts.append(f"{need_o} number")
         log(f"  [INFO] Backfill {backfill}/{MAX_BACKFILL}: missing {' + '.join(parts)}...")
 
         # Send short topic keywords instead of full question text to save tokens
         existing_topics = ', '.join(
-            ' '.join(q['content'].split()[:6]) for q in final_pick + final_num
+            ' '.join(q['content'].split()[:6]) for q in final_pick + final_open
         )
         backfill_prompt = (
             f"I still need EXACTLY {' and '.join(parts)} questions. "
@@ -1647,16 +1725,16 @@ def generate_questions(summary: str) -> list[dict]:
             new_q = [q.model_dump() for q in parsed.questions]
 
             # Validate against ALL existing questions (not just the new batch)
-            combined_for_validation = final_pick + final_num + new_q
+            combined_for_validation = final_pick + final_open + new_q
             all_valid = _validate_questions(combined_for_validation)
 
             # Only keep the truly new ones that survived validation
-            existing_set = {re.sub(r"\s+", " ", q["content"].lower().strip()) for q in final_pick + final_num}
+            existing_set = {re.sub(r"\s+", " ", q["content"].lower().strip()) for q in final_pick + final_open}
             new_valid = [q for q in all_valid if re.sub(r"\s+", " ", q["content"].lower().strip()) not in existing_set]
 
             final_pick.extend(q for q in new_valid if q["questionType"] == "pick")
-            final_num.extend(q for q in new_valid if q["questionType"] == "number")
-            log(f"  [INFO] Backfill: +{len(new_valid)} -> {len(final_pick)}pick {len(final_num)}number")
+            final_open = _take_open(final_open, new_valid)
+            log(f"  [INFO] Backfill: +{len(new_valid)} -> {len(final_pick)}pick {len(final_open)}open")
         except RuntimeError as e:
             log(f"  [WARN] Backfill stopped: {e}")
             break
@@ -1665,16 +1743,29 @@ def generate_questions(summary: str) -> list[dict]:
 
     # Strict verification
     final_pick = final_pick[:NUM_PICK]
-    final_num = final_num[:NUM_NUMBER]
-    final = final_pick + final_num
+    final = final_pick + final_open
+    types = ", ".join(f"{n} {t}" for t, n in Counter(q["questionType"] for q in final).items())
 
-    if len(final_pick) < NUM_PICK or len(final_num) < NUM_NUMBER:
-        log(f"  [WARN] TARGET NOT MET! Wanted {NUM_PICK}+{NUM_NUMBER}={NUM_PICK+NUM_NUMBER}, "
-            f"got {len(final_pick)}+{len(final_num)}={len(final)} after {MAX_BACKFILL} backfill attempts")
+    if len(final_pick) < NUM_PICK or len(final_open) < NUM_OPEN:
+        log(f"  [WARN] TARGET NOT MET! Wanted {NUM_PICK}+{NUM_OPEN}={NUM_PICK+NUM_OPEN}, "
+            f"got {len(final)} ({types}) after {MAX_BACKFILL} backfill attempts")
     else:
-        log(f"  [OK] Target met: {len(final_pick)} pick + {len(final_num)} number = {len(final)} questions")
+        log(f"  [OK] Target met: {len(final)} questions ({types})")
 
     return final
+
+
+def _take_open(current: list[dict], candidates: list[dict]) -> list[dict]:
+    """Add number, text and map questions while respecting their ceilings."""
+    chosen = list(current)
+    ceilings = {"number": NUM_OPEN, "text": MAX_TEXT, "map": MAX_MAP}
+    counts = Counter(q["questionType"] for q in chosen)
+    for q in candidates:
+        kind = q["questionType"]
+        if kind in ceilings and len(chosen) < NUM_OPEN and counts[kind] < ceilings[kind]:
+            chosen.append(q)
+            counts[kind] += 1
+    return chosen
 
 
 def upload_to_vyzyvatel(questions: list[dict]) -> None:
@@ -1787,8 +1878,8 @@ def send_discord_report(timings: dict, questions: list[dict], error_count: int, 
         return
     
     today = datetime.now().strftime("%Y-%m-%d")
-    pick_count = sum(1 for q in questions if q["questionType"] == "pick")
-    number_count = sum(1 for q in questions if q["questionType"] == "number")
+    types = Counter(q["questionType"] for q in questions)
+    type_text = ", ".join(f"{types[t]} {t}" for t in ("pick", "number", "text", "map") if types[t]) or "0"
     total_time = timings.get("total", 0)
     
     # Status
@@ -1843,7 +1934,7 @@ def send_discord_report(timings: dict, questions: list[dict], error_count: int, 
             },
             {
                 "name": "Questions",
-                "value": f"**{len(questions)}**/40 ({pick_count} pick, {number_count} number)",
+                "value": f"**{len(questions)}**/40 ({type_text})",
                 "inline": True,
             },
             {
@@ -2287,8 +2378,7 @@ def run_pipeline():
 
     # Final summary
     timings["total"] = round(time.time() - pipeline_start, 1)
-    pick_count = sum(1 for q in questions if q["questionType"] == "pick")
-    number_count = sum(1 for q in questions if q["questionType"] == "number")
+    types = Counter(q["questionType"] for q in questions)
     
     log(f"")
     log(f"  ┌─────────────────────────────────────┐")
@@ -2301,7 +2391,7 @@ def run_pipeline():
     log(f"  │  Upload:         {timings.get('upload', 0):>7.1f}s           │")
     log(f"  │  ─────────────────────────           │")
     log(f"  │  TOTAL:          {timings['total']:>7.1f}s           │")
-    log(f"  │  Questions:  {pick_count:>3}p + {number_count:>3}n = {len(questions):>3}/40  │")
+    log(f"  │  Questions:  {types['pick']:>3}p + {len(questions) - types['pick']:>3} open = {len(questions):>3}/40 │")
     log(f"  │  Facts:      {fact_count:>4} in {category_count} categories  │")
     log(f"  │  Errors:         {error_count:>4}                │")
     for name, used in _token_usage.items():

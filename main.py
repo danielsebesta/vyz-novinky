@@ -14,6 +14,7 @@ import threading
 from collections import Counter, OrderedDict
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import openai
 from openai import OpenAI
 from pydantic import BaseModel, Field
 from typing import List, Literal, Optional
@@ -59,16 +60,47 @@ RSS_FEEDS = [
     "https://sport.ceskatelevize.cz/rss",
     "https://www.parlamentnilisty.cz/export/rss.aspx",
     "https://www.blesk.cz/rss",
+    "https://servis.idnes.cz/rss.aspx?c=sport",
+    "https://servis.idnes.cz/rss.aspx?c=kultura",
+    "https://servis.idnes.cz/rss.aspx?c=technet",
+    "https://servis.idnes.cz/rss.aspx?c=ekonomika",
+    "https://www.irozhlas.cz/rss/irozhlas/section/sport",
+    "https://www.irozhlas.cz/rss/irozhlas/section/kultura",
+    "https://www.irozhlas.cz/rss/irozhlas/section/veda-technologie",
+    "https://www.ceskenoviny.cz/sluzby/rss/svet.php",
+    "https://www.sport.cz/rss",
+    "https://isport.blesk.cz/rss",
+    "https://www.root.cz/rss/zpravicky/",
+    "https://www.cnews.cz/feed/",
+    "https://vesmir.cz/cz/rss.html",
+    "https://www.zdravotnickydenik.cz/feed/",
 ]
 
 SCRAPE_HOURS_BACK = 25
 MAX_ENTRIES_PER_FEED = 0
-MAX_ARTICLE_CHARS = 6000
+MAX_ARTICLE_CHARS = 3500
+FULL_ARTICLE_MIN_CHARS = 1000  # shorter RSS content = teaser, fetch the whole article
+MAX_FULL_ARTICLES = 300        # cap on article downloads per run
+MAX_SUMMARY_CHARS = 100_000    # cap on facts sent to the premium model
 SCRAPE_WORKERS = 12
 SCRAPE_TIMEOUT = 12
 CHUNK_CHARS = 60_000
-MINI_MODEL = "gpt-5.4-mini"
-PREMIUM_MODEL = "gpt-5.4"
+
+
+def _model_list(env_name: str, default: str) -> list[str]:
+    """Comma-separated model names; later ones are fallbacks."""
+    names = os.environ.get(env_name, "") or default
+    return [n.strip() for n in names.split(",") if n.strip()]
+
+
+# OpenAI first (complimentary data-sharing tokens), then Experiential Labs ("xp:" prefix):
+# its free tier, which never charges, and only then paid cheap models (need credits).
+_XP_FALLBACKS = ("xp:gpt-6-luna:free,xp:deepseek-flash-latest:free,"
+                 "xp:gpt-6-luna,xp:claude-haiku-5.5,xp:glm-5.3-flash")
+MINI_MODELS = _model_list("MINI_MODELS", "gpt-5.4-mini,gpt-5.6-luna," + _XP_FALLBACKS)
+PREMIUM_MODELS = _model_list("PREMIUM_MODELS", "gpt-5.4,gpt-6-luna," + _XP_FALLBACKS)
+MINI_MODEL = MINI_MODELS[0]
+PREMIUM_MODEL = PREMIUM_MODELS[0]
 NUM_PICK = 20
 NUM_NUMBER = 20
 OUTPUT_DIR = "daily_questions"
@@ -101,58 +133,104 @@ USER_AGENTS = [
 
 client1 = OpenAI(api_key=OPENAI_API_KEY, timeout=API_TIMEOUT)
 client2 = OpenAI(api_key=OPENAI_API_KEY2, timeout=API_TIMEOUT) if OPENAI_API_KEY2 else None
+XP_API_KEY = os.environ.get("XP_API_KEY", "")
+# Free tier allows 10 requests/minute: let the SDK wait out 429s, and keep few calls in flight
+xp_client = OpenAI(api_key=XP_API_KEY, base_url="https://api.experientiallabs.ai/v1",
+                   timeout=API_TIMEOUT, max_retries=5) if XP_API_KEY else None
+_xp_slots = threading.Semaphore(2)
 
-_token_usage = {"client1": 0, "client2": 0}
-_mini_token_usage = {"client1": 0, "client2": 0}
+_token_usage = {"client1": 0, "client2": 0, "xp": 0}
+_mini_token_usage = {"client1": 0, "client2": 0, "xp": 0}
 
 
-def _get_client_and_name(prefer_secondary: bool = False) -> tuple:
-    """Return (client, name) — uses secondary if preferred and available."""
-    if prefer_secondary and client2 and _token_usage["client2"] < PREMIUM_TOKEN_BUDGET:
-        return client2, "client2"
-    if _token_usage["client1"] < PREMIUM_TOKEN_BUDGET:
-        return client1, "client1"
-    if client2 and _token_usage["client2"] < PREMIUM_TOKEN_BUDGET:
-        return client2, "client2"
-    # Both exhausted — hard stop to prevent billing
-    raise RuntimeError(
-        f"Both API key budgets exhausted! client1: {_token_usage['client1']:,}, "
-        f"client2: {_token_usage['client2']:,}. Stopping to prevent billing."
-    )
+_last_llm_error = ""
+_models_used: dict[str, Counter] = {}
+_models_lock = threading.Lock()
+
+
+def _targets(model: str, preferred: str) -> tuple[str, list[tuple]]:
+    """Map a configured model name to (API model slug, clients that can serve it)."""
+    if model.startswith("xp:"):
+        return model[3:], [("xp", xp_client)] if xp_client else []
+    clients = [(n, c) for n, c in (("client1", client1), ("client2", client2)) if c is not None]
+    clients.sort(key=lambda item: item[0] != preferred)
+    return model, clients
+
+
+def _create(name: str, c: OpenAI, model: str, parse: bool, params: dict):
+    create = c.beta.chat.completions.parse if parse else c.chat.completions.create
+    if name != "xp":
+        return create(model=model, **params)
+    params = dict(params)
+    params.pop("temperature", None)  # several of these models reject sampling controls
+    if "max_completion_tokens" in params:
+        params["max_tokens"] = params.pop("max_completion_tokens")
+    with _xp_slots:
+        return create(model=model, **params)
+
+
+def llm_call(models: list[str], preferred: str = "client1", parse: bool = False,
+             budgeted: bool = False, **kwargs) -> tuple:
+    """Call the first model and API key that works. Returns (response, client_name, model)."""
+    global _last_llm_error
+    for label in models:
+        model, clients = _targets(label, preferred)
+        if budgeted:
+            # The token budget protects the OpenAI keys only; Experiential has its own limits
+            clients = [(n, c) for n, c in clients if n == "xp" or _token_usage[n] < PREMIUM_TOKEN_BUDGET]
+        for name, c in clients:
+            params = dict(kwargs)
+            for attempt in range(1, API_RETRIES + 1):
+                try:
+                    resp = _create(name, c, model, parse, params)
+                    message = resp.choices[0].message
+                    if (message.parsed is None) if parse else (not message.content):
+                        raise ValueError("empty response")
+                    stage = "Otázky" if parse else "Fakta"
+                    with _models_lock:
+                        _models_used.setdefault(stage, Counter())[label] += 1
+                    return resp, name, label
+                except Exception as e:
+                    _last_llm_error = f"{label} ({name}): {type(e).__name__}: {e}"
+                    log(f"  [WARN] {_last_llm_error}")
+                    if isinstance(e, openai.BadRequestError) and "temperature" in str(e) and "temperature" in params:
+                        del params["temperature"]
+                        continue
+                    # Retrying the same request cannot fix these, move on
+                    if isinstance(e, (openai.NotFoundError, openai.AuthenticationError,
+                                      openai.PermissionDeniedError, openai.BadRequestError)):
+                        break
+                    # The xp client already waited and retried on its own
+                    if name == "xp" and isinstance(e, openai.APIStatusError):
+                        break
+                    if attempt < API_RETRIES:
+                        time.sleep(5 * attempt)
+    raise RuntimeError(f"All models failed. Last error: {_last_llm_error or 'no usable model or API key'}")
+
+
+def _check_models() -> int:
+    """Send a tiny request to every configured model. Returns the number of failures."""
+    failures = 0
+    for label in dict.fromkeys(PREMIUM_MODELS + MINI_MODELS):
+        model, clients = _targets(label, "client1")
+        if not clients:
+            log(f"  [SKIP] {label} — no API key configured")
+        for name, c in clients:
+            try:
+                _create(name, c, model, False, {"messages": [{"role": "user", "content": "hi"}],
+                                                "max_completion_tokens": 16})
+                log(f"  [OK] {name} ({label})")
+            except Exception as e:
+                log(f"  [ERR] {name} ({label}) - {type(e).__name__}: {e}")
+                failures += 1
+    return failures
 
 
 def preflight_check():
-    """Verify OpenAI API connections."""
+    """Verify API connections."""
     log("Checking API connections...")
-
-    for name, c in [("client1", client1), ("client2", client2)]:
-        if c is None:
-            log(f"  [SKIP] {name} — no API key configured")
-            continue
-        for model in (PREMIUM_MODEL, MINI_MODEL):
-            try:
-                c.chat.completions.create(
-                    model=model,
-                    messages=[{"role": "user", "content": "hi"}],
-                    max_completion_tokens=5,
-                )
-                log(f"  [OK] {name} ({model})")
-            except Exception as e:
-                log(f"  [ERR] {name} ({model}) - {type(e).__name__}: {e}")
-
+    _check_models()
     log("")
-
-
-def api_call_with_retry(func, *args, **kwargs):
-    """Call API function with automatic retry and exponential backoff."""
-    for attempt in range(1, API_RETRIES + 1):
-        try:
-            return func(*args, **kwargs)
-        except Exception as e:
-            log(f"  [WARN] Attempt {attempt}/{API_RETRIES}: {type(e).__name__}: {e}")
-            if attempt == API_RETRIES:
-                raise
-            time.sleep(5 * attempt)
 
 
 class Question(BaseModel):
@@ -308,7 +386,7 @@ def _random_headers(url: str) -> dict:
         "User-Agent": random.choice(USER_AGENTS),
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "Accept-Language": "cs-CZ,cs;q=0.9,en;q=0.5",
-        "Accept-Encoding": "gzip, deflate, br",
+        "Accept-Encoding": "gzip, deflate",
         "DNT": "1",
         "Connection": "keep-alive",
         "Upgrade-Insecure-Requests": "1",
@@ -407,15 +485,52 @@ def start_wireproxy() -> bool:
     return False
 
 
+def _paragraph_text(node) -> str:
+    texts = [p.get_text().strip() for p in node.find_all("p")]
+    return " ".join(t for t in texts if len(t) > 20)
+
+
+def _json_ld_body(soup) -> str:
+    """articleBody from structured data, if the page publishes it."""
+    for script in soup.find_all("script", type="application/ld+json"):
+        try:
+            stack = [json.loads(script.string or "")]
+        except ValueError:
+            continue
+        while stack:
+            item = stack.pop()
+            if isinstance(item, list):
+                stack.extend(item)
+            elif isinstance(item, dict):
+                body = item.get("articleBody")
+                if isinstance(body, str) and len(body) >= 200:
+                    return BeautifulSoup(body, "html.parser").get_text(" ", strip=True)
+                stack.extend(item.values())
+    return ""
+
+
 def _extract_html_text(html: str) -> str:
     """Extract article text from HTML content."""
     soup = BeautifulSoup(html, "html.parser")
-    for tag in soup.find_all(["script", "style", "nav", "footer", "aside", "header", "form", "iframe"]):
-        tag.decompose()
-    paragraphs = (soup.find("article") or soup).find_all("p")
-    texts = [p.get_text().strip() for p in paragraphs]
-    text = " ".join(t for t in texts if len(t) > 20)
+    text = _json_ld_body(soup)
+    if not text:
+        for tag in soup.find_all(["script", "style", "nav", "footer", "aside", "header", "form", "iframe"]):
+            tag.decompose()
+        # Pages often wrap teasers in <article> too, so take the one with the most text
+        text = max((_paragraph_text(a) for a in soup.find_all("article")), key=len, default="")
+        if len(text) < 500:
+            text = max(text, _paragraph_text(soup), key=len)
     return text[:MAX_ARTICLE_CHARS] if MAX_ARTICLE_CHARS else text
+
+
+_walled_domains: set = set()  # sites that answered with a cookie consent page this run
+
+
+def _is_consent_wall(requested_url: str, final_url: str) -> bool:
+    if "nastaveni-souhlasu" not in final_url:
+        return False
+    _walled_domains.add(_get_domain(requested_url))
+    return True
 
 
 def scrape_article_text(url: str) -> str:
@@ -443,6 +558,9 @@ def scrape_article_text(url: str) -> str:
             if "text/html" not in res.headers.get("Content-Type", ""):
                 _track_error(url, "non_html")
                 return ""
+            if _is_consent_wall(url, res.url):
+                _track_error(url, "consent_wall")
+                return ""
             return _extract_html_text(res.text)
         except (requests.HTTPError, requests.Timeout, requests.ConnectionError):
             pass
@@ -459,6 +577,9 @@ def scrape_article_text(url: str) -> str:
                 res.raise_for_status()
                 if "text/html" not in res.headers.get("Content-Type", ""):
                     _track_error(url, "non_html")
+                    return ""
+                if _is_consent_wall(url, res.url):
+                    _track_error(url, "consent_wall")
                     return ""
                 return _extract_html_text(res.text)
             except requests.Timeout:
@@ -518,20 +639,46 @@ def scrape_single_entry(entry) -> dict | None:
     # 1. Try RSS content first (free, instant, no HTTP needed)
     rss_content = clean_garbage(_get_rss_content(entry))
 
-    # 2. If RSS content is rich enough (>200 chars), use it directly
-    if len(rss_content) >= 200:
-        return {"title": entry.get("title", ""), "content": rss_content[:MAX_ARTICLE_CHARS]}
+    # 2. If RSS carries the whole article, use it directly
+    title = entry.get("title", "")
+    if len(rss_content) >= FULL_ARTICLE_MIN_CHARS:
+        return {"title": title, "content": rss_content[:MAX_ARTICLE_CHARS]}
 
-    # 3. Otherwise, try scraping the article URL
-    scraped = clean_garbage(scrape_article_text(url))
-    if len(scraped) >= 200:
-        return {"title": entry.get("title", ""), "content": scraped}
+    # 3. Otherwise download the article, within the per-run cap
+    if domain not in SKIP_SCRAPE_DOMAINS | _walled_domains and _take_download_slot():
+        scraped = clean_garbage(scrape_article_text(url))
+        if len(scraped) >= 200 and len(scraped) > len(rss_content):
+            return {"title": title, "content": scraped}
 
-    # 4. Fall back to whatever RSS content we have (even if short)
+    # 4. Fall back to the RSS teaser
     if len(rss_content) >= 80:
-        return {"title": entry.get("title", ""), "content": rss_content}
+        return {"title": title, "content": rss_content}
 
     return None
+
+
+_download_lock = threading.Lock()
+_downloads_left = MAX_FULL_ARTICLES
+
+
+def _take_download_slot() -> bool:
+    global _downloads_left
+    with _download_lock:
+        _downloads_left -= 1
+        return _downloads_left >= 0
+
+
+def _fetch_feed(url: str):
+    """Download one RSS feed."""
+    res = SESSION.get(url, timeout=SCRAPE_TIMEOUT, headers={
+        "User-Agent": random.choice(USER_AGENTS),
+        "Accept": "application/rss+xml, application/xml, text/xml, */*",
+    })
+    res.raise_for_status()
+    return feedparser.parse(res.content)
+
+
+_pending_seen_urls: set = set()
 
 
 SEEN_URLS_FILE = os.path.join(OUTPUT_DIR, "seen_urls.json")
@@ -583,29 +730,35 @@ def fetch_daily_news() -> str:
 
     entries_to_scrape = []
     skipped_seen = 0
-    for url in RSS_FEEDS:
+    queued: set[str] = set()
+    with ThreadPoolExecutor(max_workers=SCRAPE_WORKERS) as pool:
+        feed_jobs = [(url, pool.submit(_fetch_feed, url)) for url in RSS_FEEDS]
+    for url, job in feed_jobs:
         source = url.split("/")[2]
         try:
-            res = SESSION.get(url, timeout=SCRAPE_TIMEOUT, headers={
-                "User-Agent": random.choice(USER_AGENTS),
-                "Accept": "application/rss+xml, application/xml, text/xml, */*",
-            })
-            feed = feedparser.parse(res.content)
+            feed = job.result()
             recent = [e for e in feed.entries if is_recent(e, cutoff)]
             if MAX_ENTRIES_PER_FEED:
                 recent = recent[:MAX_ENTRIES_PER_FEED]
-            # Skip articles we've already processed in previous runs
+            # Skip articles from previous runs and ones another feed already listed
             fresh = []
             for e in recent:
                 link = e.get("link", "")
-                if link in seen_urls:
+                if link in seen_urls or link in queued:
                     skipped_seen += 1
                 else:
+                    queued.add(link)
                     fresh.append(e)
             log(f"  [OK] {source}: {len(fresh)}/{len(feed.entries)} (skipped {len(recent) - len(fresh)} seen)")
             entries_to_scrape.extend(fresh)
         except Exception as e:
-            log(f"  [ERR] {source}: {e}")
+            log(f"  [ERR] {source}: {type(e).__name__}: {e}")
+
+    # Spread the download cap evenly across sources
+    random.shuffle(entries_to_scrape)
+    global _downloads_left
+    _downloads_left = MAX_FULL_ARTICLES
+    _walled_domains.clear()
 
     log(f"  [INFO] {len(entries_to_scrape)} new articles to download (skipped {skipped_seen} already seen)")
 
@@ -637,9 +790,9 @@ def fetch_daily_news() -> str:
     results = _title_dedup(results)
     log(f"  [INFO] {before} articles -> {len(results)} after deduplication (content + title)")
 
-    # Save all processed URLs for cross-run dedup
-    new_urls = {e.get("link", "") for e in entries_to_scrape if e.get("link")}
-    _save_seen_urls(new_urls)
+    # Marked as seen only after facts are extracted, so a failed run loses nothing
+    _pending_seen_urls.clear()
+    _pending_seen_urls.update(e.get("link", "") for e in entries_to_scrape if e.get("link"))
 
     data = "\n\n".join(f"TITLE: {r['title']}\nCONTENT: {r['content']}\n---" for r in results)
     log(f"  [INFO] {len(data):,} characters gathered")
@@ -725,9 +878,8 @@ def extract_facts(raw_text: str) -> str:
     log(f"  [INFO] {len(chunks)} chunk(s) - starting parallel extraction...")
 
     def process_chunk(idx, chunk):
-        resp = api_call_with_retry(
-            client1.chat.completions.create,
-            model=MINI_MODEL,
+        resp, client_name, _ = llm_call(
+            MINI_MODELS,
             messages=[
                 {"role": "system", "content": MINI_SYSTEM_PROMPT},
                 {"role": "user", "content": f"Extract ALL facts.\n\nDATA:\n{chunk}"},
@@ -736,7 +888,7 @@ def extract_facts(raw_text: str) -> str:
         )
         content = resp.choices[0].message.content
         if resp.usage:
-            _mini_token_usage["client1"] += resp.usage.total_tokens
+            _mini_token_usage[client_name] += resp.usage.total_tokens
         log(f"  [OK] Chunk {idx}/{len(chunks)} completed.")
         return content
 
@@ -983,7 +1135,7 @@ def _categorize_by_keywords(facts: list[str]) -> tuple[dict[str, list[str]], lis
 
 
 def _categorize_unmatched_llm(unmatched: list[str]) -> dict[str, list[str]]:
-    """Send unmatched facts to gpt-5.4-mini for categorization (single API call)."""
+    """Send unmatched facts to the mini model for categorization (single API call)."""
     if not unmatched:
         return {}
 
@@ -996,9 +1148,8 @@ def _categorize_unmatched_llm(unmatched: list[str]) -> dict[str, list[str]]:
     )
 
     try:
-        resp = api_call_with_retry(
-            client1.chat.completions.create,
-            model=MINI_MODEL,
+        resp, client_name, _ = llm_call(
+            MINI_MODELS,
             messages=[
                 {"role": "system", "content": "You are a news categorizer. Assign each fact to exactly one category. Output in Markdown with ## headers and - bullets. CZECH language."},
                 {"role": "user", "content": prompt},
@@ -1007,7 +1158,7 @@ def _categorize_unmatched_llm(unmatched: list[str]) -> dict[str, list[str]]:
         )
         content = resp.choices[0].message.content or ""
         if resp.usage:
-            _mini_token_usage["client1"] += resp.usage.total_tokens
+            _mini_token_usage[client_name] += resp.usage.total_tokens
 
         # Strip markdown code fences
         content = re.sub(r"^```(?:markdown|md)?\s*\n?", "", content)
@@ -1063,7 +1214,7 @@ def _dedup_category_facts(facts: list[str], threshold: float = 0.55) -> list[str
 
 
 def categorize_facts(raw_facts: str) -> str:
-    """Hybrid categorization: Python keywords first, gpt-5.4-mini for unmatched."""
+    """Hybrid categorization: Python keywords first, the mini model for unmatched."""
     log("[3/6] Categorizing & Prioritizing Facts (hybrid)...")
 
     # Parse bullet facts from extraction output
@@ -1084,13 +1235,15 @@ def categorize_facts(raw_facts: str) -> str:
     matched_count = sum(len(v) for v in categorized.values())
     log(f"  [OK] Keywords matched {matched_count}/{len(facts)} facts, {len(unmatched)} unmatched")
 
-    # Pass 2: gpt-5.4-mini for unmatched (one small API call)
+    # Pass 2: the mini model for unmatched (one small API call)
     if unmatched:
         log(f"  [INFO] Sending {len(unmatched)} unmatched facts to {MINI_MODEL}...")
-        llm_categorized = _categorize_unmatched_llm(unmatched)
+        llm_results = []
+        for i in range(0, len(unmatched), 150):
+            llm_results.extend(_categorize_unmatched_llm(unmatched[i : i + 150]).items())
 
         # Merge LLM results into main categories
-        for cat, cat_facts in llm_categorized.items():
+        for cat, cat_facts in llm_results:
             # Map LLM category names to our standard names
             matched_key = None
             for key in categorized:
@@ -1106,6 +1259,16 @@ def categorize_facts(raw_facts: str) -> str:
     # Deduplicate within each category
     for cat in categorized:
         categorized[cat] = _dedup_category_facts(categorized[cat])
+
+    # Keep the premium model's input within budget, trimming all categories evenly
+    size = sum(len(f) + 3 for facts_ in categorized.values() for f in facts_)
+    if size > MAX_SUMMARY_CHARS:
+        share = MAX_SUMMARY_CHARS / size
+        for cat, cat_facts in categorized.items():
+            keep = int(len(cat_facts) * share)
+            picked = sorted(random.sample(range(len(cat_facts)), keep))
+            categorized[cat] = [cat_facts[i] for i in picked]
+        log(f"  [INFO] Facts trimmed from {size:,} to about {MAX_SUMMARY_CHARS:,} characters")
 
     # Build output in same format as before
     output_lines = []
@@ -1370,8 +1533,9 @@ def _validate_questions(questions: list[dict]) -> list[dict]:
 
 def _generate_gpt_questions(summary: str, quiz_prompt: str, use_secondary: bool = False) -> list[dict]:
     """Generate questions via GPT model using available client."""
-    active_client, client_name = _get_client_and_name(prefer_secondary=use_secondary)
-    log(f"  [INFO] Generating questions using {PREMIUM_MODEL} via {client_name}...")
+    preferred = "client2" if use_secondary else "client1"
+    client_name = preferred
+    log(f"  [INFO] Generating questions using {PREMIUM_MODEL}...")
     all_q: list[dict] = []
 
     for attempt in range(1, 4):
@@ -1385,9 +1549,8 @@ def _generate_gpt_questions(summary: str, quiz_prompt: str, use_secondary: bool 
         else:
             prompt = summary
 
-        resp = api_call_with_retry(
-            active_client.beta.chat.completions.parse,
-            model=PREMIUM_MODEL,
+        resp, client_name, _ = llm_call(
+            PREMIUM_MODELS, preferred=preferred, parse=True, budgeted=True,
             messages=[
                 {"role": "system", "content": quiz_prompt},
                 {"role": "user", "content": prompt},
@@ -1406,7 +1569,7 @@ def _generate_gpt_questions(summary: str, quiz_prompt: str, use_secondary: bool 
         if resp.usage:
             tokens = resp.usage.total_tokens
             _token_usage[client_name] += tokens
-            log(f"  [INFO] {client_name} tokens: {tokens:,} (budget: {_token_usage[client_name]:,}/{PREMIUM_TOKEN_BUDGET:,})")
+            log(f"  [INFO] {client_name} tokens: {tokens:,} (total: {_token_usage[client_name]:,})")
         all_q.extend(new_q)
         log(f"  [INFO] GPT: +{len(new_q)} -> total {len(all_q)}")
 
@@ -1418,6 +1581,7 @@ def generate_questions(summary: str) -> list[dict]:
     """Generate, validate and backfill questions via GPT."""
     _token_usage["client1"] = 0
     _token_usage["client2"] = 0
+    _token_usage["xp"] = 0
     budget_info = f"2x {PREMIUM_TOKEN_BUDGET:,}" if client2 else f"{PREMIUM_TOKEN_BUDGET:,}"
     log(f"[4/6] Generating Questions ({PREMIUM_MODEL}, budget: {budget_info} tokens)...")
     quiz_prompt = _build_quiz_prompt()
@@ -1440,15 +1604,8 @@ def generate_questions(summary: str) -> list[dict]:
             PREMIUM_TOKEN_BUDGET - _token_usage["client1"],
             (PREMIUM_TOKEN_BUDGET - _token_usage["client2"]) if client2 else 0
         )
-        if remaining < 30_000:
+        if remaining < 30_000 and not xp_client:
             log(f"  [INFO] Budget too low for backfill ({remaining:,} tokens remaining). Stopping.")
-            break
-
-        # Pick best available client
-        try:
-            active_client, client_name = _get_client_and_name(prefer_secondary=True)
-        except RuntimeError:
-            log(f"  [WARN] Both budgets exhausted, stopping backfill.")
             break
 
         parts = []
@@ -1456,7 +1613,7 @@ def generate_questions(summary: str) -> list[dict]:
             parts.append(f"{need_p} pick")
         if need_n > 0:
             parts.append(f"{need_n} number")
-        log(f"  [INFO] Backfill {backfill}/{MAX_BACKFILL}: missing {' + '.join(parts)}, using {client_name}...")
+        log(f"  [INFO] Backfill {backfill}/{MAX_BACKFILL}: missing {' + '.join(parts)}...")
 
         # Send short topic keywords instead of full question text to save tokens
         existing_topics = ', '.join(
@@ -1469,9 +1626,8 @@ def generate_questions(summary: str) -> list[dict]:
         )
 
         try:
-            resp = api_call_with_retry(
-                active_client.beta.chat.completions.parse,
-                model=PREMIUM_MODEL,
+            resp, client_name, _ = llm_call(
+                PREMIUM_MODELS, preferred="client2", parse=True, budgeted=True,
                 messages=[
                     {"role": "system", "content": quiz_prompt},
                     {"role": "user", "content": backfill_prompt},
@@ -1502,7 +1658,7 @@ def generate_questions(summary: str) -> list[dict]:
             final_num.extend(q for q in new_valid if q["questionType"] == "number")
             log(f"  [INFO] Backfill: +{len(new_valid)} -> {len(final_pick)}pick {len(final_num)}number")
         except RuntimeError as e:
-            log(f"  [WARN] Budget exhausted during backfill: {e}")
+            log(f"  [WARN] Backfill stopped: {e}")
             break
         except Exception as e:
             log(f"  [ERR] Backfill error: {e}")
@@ -1657,6 +1813,10 @@ def send_discord_report(timings: dict, questions: list[dict], error_count: int, 
     for name, used in _token_usage.items():
         if name == "client2" and not client2:
             continue
+        if name == "xp":
+            if used:
+                token_lines.append(f"`xp`: {used:,}")
+            continue
         pct = round(used / PREMIUM_TOKEN_BUDGET * 100) if PREMIUM_TOKEN_BUDGET else 0
         bar = "█" * (pct // 10) + "░" * (10 - pct // 10)
         token_lines.append(f"`{name}`: {used:,} / {PREMIUM_TOKEN_BUDGET:,} ({pct}%) {bar}")
@@ -1664,11 +1824,14 @@ def send_discord_report(timings: dict, questions: list[dict], error_count: int, 
 
     # Token usage (mini)
     mini_budget = 2_500_000
-    mini_total = sum(_mini_token_usage.values())
+    mini_total = sum(v for name, v in _mini_token_usage.items() if name != "xp")
     mini_pct = round(mini_total / mini_budget * 100) if mini_budget else 0
     mini_bar = "█" * (mini_pct // 10) + "░" * (10 - mini_pct // 10)
     mini_text = f"`total`: {mini_total:,} / {mini_budget:,} ({mini_pct}%) {mini_bar}"
     
+    if _mini_token_usage["xp"]:
+        mini_text += f"\n`xp`: {_mini_token_usage['xp']:,}"
+
     embed = {
         "title": f"📰 Daily Quiz — {today}",
         "color": color,
@@ -1705,12 +1868,12 @@ def send_discord_report(timings: dict, questions: list[dict], error_count: int, 
                 "inline": True,
             },
             {
-                "name": "🔑 Premium Tokens (gpt-5.4)",
+                "name": "🔑 Premium Tokens",
                 "value": token_text,
                 "inline": False,
             },
             {
-                "name": "🔑 Mini Tokens (gpt-5.4-mini)",
+                "name": "🔑 Mini Tokens",
                 "value": mini_text,
                 "inline": False,
             },
@@ -1718,9 +1881,18 @@ def send_discord_report(timings: dict, questions: list[dict], error_count: int, 
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
     
+    model_lines = [
+        f"{stage}: " + ", ".join(f"`{label}` ×{n}" for label, n in used.most_common())
+        for stage, used in _models_used.items()
+    ]
+    embed["fields"].insert(3, {"name": "🧠 Modely", "value": "\n".join(model_lines)[:1000] or "žádný neodpověděl", "inline": False})
+
+    if len(questions) < 40 and _last_llm_error:
+        embed["fields"].insert(4, {"name": "⚠️ Poslední chyba modelu", "value": _last_llm_error[:1000], "inline": False})
+
     # Add scrape errors field only if there were errors
     if scrape_lines:
-        embed["fields"].insert(5, {
+        embed["fields"].append({
             "name": "🔴 Scrape Errors",
             "value": scrape_text,
             "inline": False,
@@ -1833,23 +2005,9 @@ def run_dry_test():
     else:
         log("  [SKIP] Wireproxy not configured or failed")
 
-    # 2. OpenAI API
-    log("[2/5] OpenAI API connections...")
-    for name, c in [("client1", client1), ("client2", client2)]:
-        if c is None:
-            log(f"  [SKIP] {name} — no API key")
-            continue
-        for model in (PREMIUM_MODEL, MINI_MODEL):
-            try:
-                c.chat.completions.create(
-                    model=model,
-                    messages=[{"role": "user", "content": "test"}],
-                    max_completion_tokens=5,
-                )
-                log(f"  [OK] {name} ({model})")
-            except Exception as e:
-                log(f"  [ERR] {name} ({model}) - {type(e).__name__}: {e}")
-                errors += 1
+    # 2. LLM APIs
+    log("[2/5] Model connections...")
+    errors += _check_models()
 
     # 3. RSS feeds
     log("[3/5] RSS feeds...")
@@ -2022,9 +2180,13 @@ def run_pipeline():
     questions = []
     pipeline_start = time.time()
 
-    # Reset mini token tracking for this run
+    # Reset per-run state
+    global _last_llm_error
+    _last_llm_error = ""
     _mini_token_usage["client1"] = 0
     _mini_token_usage["client2"] = 0
+    _mini_token_usage["xp"] = 0
+    _models_used.clear()
 
     # Cleanup old debug files (>7 days)
     for f in os.listdir(OUTPUT_DIR):
@@ -2073,6 +2235,8 @@ def run_pipeline():
         error_count += 1
         send_discord_report(timings, [], error_count, dict(_scrape_errors), 0, 0)
         return
+
+    _save_seen_urls(_pending_seen_urls)
 
     with open(os.path.join(OUTPUT_DIR, f"debug_2_extracted_facts_{today}.txt"), "w", encoding="utf-8") as f:
         f.write(facts)
@@ -2141,7 +2305,7 @@ def run_pipeline():
     log(f"  │  Facts:      {fact_count:>4} in {category_count} categories  │")
     log(f"  │  Errors:         {error_count:>4}                │")
     for name, used in _token_usage.items():
-        if name == "client2" and not client2:
+        if (name == "client2" and not client2) or (name == "xp" and not used):
             continue
         log(f"  │  {name}: {used:>7,} / {PREMIUM_TOKEN_BUDGET:,} tkn │")
     log(f"  └─────────────────────────────────────┘")

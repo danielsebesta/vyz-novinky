@@ -1,6 +1,6 @@
 # Novinky z ČR a světa
 
-Python skript pro neustále aktualizovanou sadu otázek o aktuálním dění do hry [Vyzyvatel.com](https://vyzyvatel.com). Data z 20+ webů zpracovávají modely GPT-5-Mini a GPT-5.4.
+Python skript pro neustále aktualizovanou sadu otázek o aktuálním dění do hry [Vyzyvatel.com](https://vyzyvatel.com). Data z 20+ webů zpracovávají modely GPT-5.4 mini a GPT-5.4.
 
 **Sada:** [Novinky z ČR a světa](https://vyzyvatel.com/dashboard/sets/5402)
 
@@ -8,9 +8,9 @@ Python skript pro neustále aktualizovanou sadu otázek o aktuálním dění do 
 
 Pipeline se spouští každý den v naplánovaný čas (výchozí 11:00 CET) a prochází 6 kroky:
 
-1. **Scraping** — stáhne články z 25 českých zpravodajských RSS feedů s rate limitingem per doména, rotací User-Agent a volitelným SOCKS5 proxy přes Cloudflare WARP
-2. **Extrakce faktů** — GPT-5-Mini vytáhne konkrétní fakta (čísla, jména, místa, výsledky)
-3. **Kategorizace** — hybridní přístup: Python keyword matching pro ~80 % faktů, GPT-5-Mini pro zbytek. 8 kategorií (politika, sport, ekonomika, technologie, kultura, věda, společnost, svět)
+1. **Scraping** — stáhne články z desítek českých zpravodajských RSS feedů (u krátkých perexů stáhne celý článek) s rate limitingem per doména, rotací User-Agent a volitelným SOCKS5 proxy přes Cloudflare WARP
+2. **Extrakce faktů** — mini model vytáhne konkrétní fakta (čísla, jména, místa, výsledky)
+3. **Kategorizace** — hybridní přístup: Python keyword matching pro ~80 % faktů, mini model pro zbytek. 8 kategorií (politika, sport, ekonomika, technologie, kultura, věda, společnost, svět)
 4. **Generování otázek** — GPT-5.4 vytvoří 20 výběrových + 20 číselných otázek s validací, deduplikací a backfillem
 5. **Upload** — ve 12:00 odešle otázky do Vyzyvatel API
 6. **Cleanup** — smaže otázky starší než 7 dní
@@ -34,6 +34,9 @@ Pipeline se spouští každý den v naplánovaný čas (výchozí 11:00 CET) a p
 | `DISCORD_WEBHOOK_URL` | Ne | Discord webhook pro denní reporty |
 | `DISCORD_DASHBOARD_MSG_ID` | Ne | ID Discord zprávy pro live dashboard |
 | `WG_CONF_BASE64` | Ne | Base64-encoded WireGuard/WARP config pro proxy fallback |
+| `XP_API_KEY` | Ne | Klíč Experiential Labs (experientiallabs.ai) pro záložní modely |
+| `MINI_MODELS` | Ne | Modely pro extrakci oddělené čárkou v pořadí zkoušení, `xp:` = Experiential |
+| `PREMIUM_MODELS` | Ne | Totéž pro generování otázek |
 | `DRY_RUN` | Ne | `true` pro otestování všech připojení bez generování |
 
 ## Spuštění
@@ -65,8 +68,10 @@ Testuje: wireproxy tunel, OpenAI API klíče, všechny RSS feedy, scraping (př�
 
 Navrženo pro provoz v rámci OpenAI free tier limitů se 2 API klíči:
 
-- GPT-5-Mini: ~100K–300K / 2.5M tokenů na klíč denně
+- GPT-5.4 mini: ~300K–600K (odhad) / 2.5M tokenů na klíč denně
 - GPT-5.4: ~55K–160K / 250K tokenů na klíč denně
+
+Záložní modely: bez `XP_API_KEY` se přeskočí. Nejdřív se zkouší bezplatné varianty (`:free`), placené (`gpt-6-luna`, `claude-haiku-5.5`, `glm-5.3-flash`) strhávají kredity, pokud je účet má.
 
 ## Licence
 

@@ -67,7 +67,7 @@ MAX_ARTICLE_CHARS = 6000
 SCRAPE_WORKERS = 12
 SCRAPE_TIMEOUT = 12
 CHUNK_CHARS = 60_000
-MINI_MODEL = "gpt-5-mini"
+MINI_MODEL = "gpt-5.4-mini"
 PREMIUM_MODEL = "gpt-5.4"
 NUM_PICK = 20
 NUM_NUMBER = 20
@@ -983,7 +983,7 @@ def _categorize_by_keywords(facts: list[str]) -> tuple[dict[str, list[str]], lis
 
 
 def _categorize_unmatched_llm(unmatched: list[str]) -> dict[str, list[str]]:
-    """Send unmatched facts to gpt-5-mini for categorization (single API call)."""
+    """Send unmatched facts to gpt-5.4-mini for categorization (single API call)."""
     if not unmatched:
         return {}
 
@@ -1063,7 +1063,7 @@ def _dedup_category_facts(facts: list[str], threshold: float = 0.55) -> list[str
 
 
 def categorize_facts(raw_facts: str) -> str:
-    """Hybrid categorization: Python keywords first, gpt-5-mini for unmatched."""
+    """Hybrid categorization: Python keywords first, gpt-5.4-mini for unmatched."""
     log("[3/6] Categorizing & Prioritizing Facts (hybrid)...")
 
     # Parse bullet facts from extraction output
@@ -1084,7 +1084,7 @@ def categorize_facts(raw_facts: str) -> str:
     matched_count = sum(len(v) for v in categorized.values())
     log(f"  [OK] Keywords matched {matched_count}/{len(facts)} facts, {len(unmatched)} unmatched")
 
-    # Pass 2: gpt-5-mini for unmatched (one small API call)
+    # Pass 2: gpt-5.4-mini for unmatched (one small API call)
     if unmatched:
         log(f"  [INFO] Sending {len(unmatched)} unmatched facts to {MINI_MODEL}...")
         llm_categorized = _categorize_unmatched_llm(unmatched)
@@ -1710,7 +1710,7 @@ def send_discord_report(timings: dict, questions: list[dict], error_count: int, 
                 "inline": False,
             },
             {
-                "name": "🔑 Mini Tokens (gpt-5-mini)",
+                "name": "🔑 Mini Tokens (gpt-5.4-mini)",
                 "value": mini_text,
                 "inline": False,
             },

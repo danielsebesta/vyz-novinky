@@ -1410,6 +1410,15 @@ REQUIRED CONTEXT (include whichever apply):
   ✗ "Jaký výsledek měl zápas s Finskem?" (what sport? what competition?)
   ✓ "Jakým výsledkem skončil zápas české hokejové reprezentace s Finskem na Channel One Cupu?"
 
+★ EVERY QUESTION STANDS ALONE. The game shows questions one at a time, in random order.
+  NEVER refer to another question or to something not stated in this one ("těchto", "z nich", "zmíněný").
+  ✗ "Kolik z těchto dronů Ukrajina zneškodnila?"
+  ✓ "Rusko v noci vyslalo na Ukrajinu 229 dronů. Kolik jich ukrajinská obrana zneškodnila?"
+
+★ THE QUESTION MUST AGREE WITH ITS ANSWERS.
+  ✗ "Jaký náskok má Sparta na vedoucí Slavii?" (Slavia leads, so Sparta has a deficit: "Jakou ztrátu")
+  ✗ "Který americký politik řekl..." with four British politicians as options
+
 QUALITY RULES:
 - FACTUAL ACCURACY is CRITICAL. Do not mix up sports, names, disciplines.
 - NO YEARS IN QUESTIONS: Questions are daily, so current year is implied.
@@ -1494,6 +1503,58 @@ def _geocode(place: str) -> str | None:
     return result
 
 
+REVIEW_SYSTEM_PROMPT = """\
+You proofread Czech pub quiz questions. Each is shown to players ALONE, in random order, with no article.
+Flag a question only if it has one of these defects:
+1. It cannot be understood alone: it refers to something it never states, or does not say which event is meant.
+2. It contradicts itself, e.g. asks about a lead ("náskok") over whoever is in first place.
+3. It does not match its answers, e.g. asks for an American but the options are British.
+4. Broken Czech that changes or hides the meaning.
+The news is recent and may be newer than your knowledge. NEVER flag a question because you cannot verify its facts
+or because an answer surprises you. Hard questions are wanted.
+Return the flagged questions with their number and a short reason. Return an empty list if all are fine."""
+
+
+class Defect(BaseModel):
+    number: int
+    reason: str
+
+
+class ReviewResponse(BaseModel):
+    defects: List[Defect]
+
+
+def _review_questions(questions: list[dict]) -> list[dict]:
+    """Drop questions a proofreading pass finds broken. Keeps all of them if the pass fails."""
+    if not questions:
+        return questions
+    listing = "\n".join(
+        json.dumps({"number": i, "question": q["content"], "type": q["questionType"],
+                    "correct": q["correctAnswer"], "wrong": q.get("wrongAnswers") or []}, ensure_ascii=False)
+        for i, q in enumerate(questions, 1)
+    )
+    try:
+        resp, client_name, _ = llm_call(
+            PREMIUM_MODELS, preferred="client2", parse=True, budgeted=True,
+            messages=[
+                {"role": "system", "content": REVIEW_SYSTEM_PROMPT},
+                {"role": "user", "content": listing},
+            ],
+            response_format=ReviewResponse,
+            max_completion_tokens=8_000,
+        )
+    except Exception as e:
+        log(f"  [WARN] Question review failed, keeping all: {e}")
+        return questions
+    if resp.usage:
+        _token_usage[client_name] += resp.usage.total_tokens
+    defects = {d.number: d.reason for d in resp.choices[0].message.parsed.defects}
+    for number, reason in defects.items():
+        if 1 <= number <= len(questions):
+            log(f"  [WARN] Blocked (review: {reason}): {questions[number - 1]['content'][:80]}")
+    return [q for i, q in enumerate(questions, 1) if i not in defects]
+
+
 def _validate_questions(questions: list[dict]) -> list[dict]:
     """Filter out duplicate and low-quality questions."""
     seen_contents: set[str] = set()
@@ -1512,6 +1573,10 @@ def _validate_questions(questions: list[dict]) -> list[dict]:
         re.IGNORECASE
     )
 
+    # Questions are played one at a time, so they cannot point back at each other
+    back_ref_pattern = re.compile(r"\b(těchto|těmto|těmito|zmíněn\w*|zmiňovan\w*|uveden(ý|á|é|ého|ém|ých))\b",
+                                  re.IGNORECASE)
+
     for q in questions:
         # 0a) NSFW check
         if nsfw_pattern.search(q["content"]):
@@ -1521,6 +1586,10 @@ def _validate_questions(questions: list[dict]) -> list[dict]:
         # 0b) Article reference check
         if article_ref_pattern.search(q["content"]):
             log(f"  [WARN] Blocked (article ref): {q['content'][:60]}...")
+            continue
+
+        if back_ref_pattern.search(q["content"]):
+            log(f"  [WARN] Blocked (refers elsewhere): {q['content'][:60]}...")
             continue
 
         # 0c) Length check (max 150 chars)
@@ -1665,7 +1734,7 @@ def generate_questions(summary: str) -> list[dict]:
     quiz_prompt = _build_quiz_prompt()
 
     judged = _generate_gpt_questions(summary, quiz_prompt)
-    validated = _validate_questions(judged)
+    validated = _validate_questions(_review_questions(judged))
 
     final_pick = [q for q in validated if q["questionType"] == "pick"]
     final_open = _take_open([], validated)
@@ -1722,7 +1791,7 @@ def generate_questions(summary: str) -> list[dict]:
             parsed = resp.choices[0].message.parsed
             if parsed is None:
                 continue
-            new_q = [q.model_dump() for q in parsed.questions]
+            new_q = _review_questions([q.model_dump() for q in parsed.questions])
 
             # Validate against ALL existing questions (not just the new batch)
             combined_for_validation = final_pick + final_open + new_q
